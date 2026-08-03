@@ -1,0 +1,42 @@
+name: Daily Produce Price Agent
+
+on:
+  schedule:
+    - cron: '0 4 * * *'  # 04:00 UTC = 07:00 EAT
+  workflow_dispatch:      # Allows manual trigger
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          pip install requests beautifulsoup4 matplotlib pandas
+
+      - name: Restore SQLite Database Artifact
+        uses: actions/download-artifact@v3
+        with:
+          name: price-db
+          path: .
+        continue-on-error: true
+
+      - name: Execute Price Agent Script
+        env:
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          SENDER_APP_PASSWORD: ${{ secrets.SENDER_APP_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+        run: python market_agent.py
+
+      - name: Save Updated Database Artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: price-db
+          path: produce_prices.db
