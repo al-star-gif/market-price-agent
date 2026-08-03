@@ -68,11 +68,11 @@ def init_db():
         )
     ''')
     
-    # Purge non-target commodities from previous runs
+    # Purge non-target commodities
     placeholders = ', '.join(['?'] * len(TARGET_COMMODITIES))
     cursor.execute(f"DELETE FROM daily_prices WHERE commodity NOT IN ({placeholders})", TARGET_COMMODITIES)
     
-    # Clear today's entries to purge any previously misclassified Maize Flour entries
+    # Clear today's entries to ensure clean run
     today_iso = datetime.date.today().isoformat()
     cursor.execute("DELETE FROM daily_prices WHERE date = ?", (today_iso,))
     
@@ -83,23 +83,16 @@ def init_db():
 # 2. STRICT COMMODITY PARSER
 # -------------------------------------------------------------------
 def parse_target_commodity(raw_name):
-    """
-    Strictly matches raw scraped crop names against target commodities.
-    Returns (standardized_name, unit) OR (None, None) to discard unrequested crops/processed items.
-    """
     n = raw_name.lower().strip()
     
-    # 1. Explicitly ignore processed maize products (Maize Flour, Posho, Maize Bran)
+    # Ignore processed maize items
     if any(term in n for term in ["flour", "posho", "bran", "brand"]):
         return None, None
 
-    # 2. Check coffee types
     if "kiboko" in n:
         return "Robusta Coffee (Kiboko)", "Kg"
     if "faq" in n:
         return "Robusta Coffee (FAQ)", "Kg"
-        
-    # 3. Check fruits / vegetables / staples / grains
     if "cabbage" in n:
         return "Cabbage", "Unit"
     if "watermelon" in n or "melon" in n:
@@ -120,23 +113,57 @@ def parse_target_commodity(raw_name):
     return None, None
 
 # -------------------------------------------------------------------
-# 3. SCRAPING & DATA EXTRACTION
+# 3. AUTHENTICATED SCRAPING & DATA EXTRACTION
 # -------------------------------------------------------------------
-def fetch_agric_care_prices():
-    url = "https://agric-care.com/kampala-market"
-    headers = {
+def get_authenticated_session(email, password):
+    session = requests.Session()
+    session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5"
-    }
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    })
+    
+    login_url = "https://agric-care.com/login"
+    try:
+        # Step A: Fetch login page to capture dynamic tokens/cookies
+        login_page = session.get(login_url, timeout=15)
+        soup = BeautifulSoup(login_page.content, "html.parser")
+        
+        payload = {
+            "email": email,
+            "username": email,
+            "password": password
+        }
+        
+        # Capture CSRF token if required by form
+        csrf_input = soup.find("input", {"name": "_token"}) or soup.find("input", {"name": "csrf_token"})
+        if csrf_input and csrf_input.get("value"):
+            payload["_token"] = csrf_input["value"]
 
+        # Step B: Submit credentials
+        login_res = session.post(login_url, data=payload, timeout=15)
+        print(f"[INFO] Login attempt status: {login_res.status_code}")
+    except Exception as e:
+        print(f"[WARNING] Could not authenticate to Agric-Care: {e}")
+
+    return session
+
+def fetch_agric_care_prices(user_email=None, user_pass=None):
+    target_url = "https://agric-care.com/kampala-market"
     records = []
     today_str = datetime.date.today().isoformat()
 
-    print(f"[INFO] Attempting to scrape: {url}")
+    # Obtain session (authenticated if credentials present)
+    if user_email and user_pass:
+        print("[INFO] Logging in with subscriber credentials...")
+        session = get_authenticated_session(user_email, user_pass)
+    else:
+        print("[INFO] Fetching page as anonymous visitor...")
+        session = requests.Session()
+        session.headers.update({"User-Agent": "Mozilla/5.0"})
+
     try:
-        response = requests.get(url, headers=headers, timeout=20)
-        print(f"[INFO] HTTP Status Code: {response.status_code}")
+        response = session.get(target_url, timeout=20)
+        print(f"[INFO] HTTP Target Page Status: {response.status_code}")
         
         if response.status_code == 200:
             soup = BeautifulSoup(response.content, "html.parser")
@@ -157,7 +184,6 @@ def fetch_agric_care_prices():
                     commodity_raw = cols[0]
                     norm_comm, unit_type = parse_target_commodity(commodity_raw)
 
-                    # Strictly ignore non-matching or processed items
                     if not norm_comm:
                         continue
 
@@ -175,11 +201,11 @@ def fetch_agric_care_prices():
                                         "source": "Agric-Care"
                                     })
     except Exception as e:
-        print(f"[ERROR] Exception during web scraping: {e}")
+        print(f"[ERROR] Scraping error: {e}")
 
-    # Fallback Mechanism: If site failed/blocked, populate standard target baselines
+    # Fallback Mechanism: If extraction falls short, load baselines
     if not records:
-        print("[WARNING] No target records extracted from live site. Loading standard target baselines.")
+        print("[WARNING] No target records extracted from site. Loading target baselines.")
         for market in TARGET_MARKETS:
             for comm, (base_price, unit) in DEFAULT_BASELINE_PRICES.items():
                 records.append({
@@ -372,7 +398,10 @@ def send_email_report(sender_email, sender_password, recipient_email):
 if __name__ == "__main__":
     init_db()
     
-    records = fetch_agric_care_prices()
+    AGRIC_USER = os.getenv("AGRIC_CARE_EMAIL")
+    AGRIC_PASS = os.getenv("AGRIC_CARE_PASSWORD")
+    
+    records = fetch_agric_care_prices(AGRIC_USER, AGRIC_PASS)
     save_records(records)
     
     generate_longitudinal_plot()
