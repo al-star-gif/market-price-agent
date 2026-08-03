@@ -30,12 +30,18 @@ TARGET_COMMODITIES = [
     "Live Goat"
 ]
 
+# Source URL mapping for hyperlinks
+SOURCE_URLS = {
+    "Agric-Care": "https://agric-care.com/kampala-market",
+    "Market Baseline": "https://agric-care.com/kampala-market"
+}
+
 # Baseline fallback prices (UGX) if live scraping fails
 DEFAULT_BASELINE_PRICES = {
     "Cabbage": (3000, "Unit"),
     "Watermelon": (6000, "Unit"),
     "Matooke": (25000, "Unit"),
-    "Maize Grain": (1500, "Kg"),
+    "Maize Grain": (1200, "Kg"),
     "Beans": (3500, "Kg"),
     "Groundnuts": (6000, "Kg"),
     "Robusta Coffee (Kiboko)": (4200, "Kg"),
@@ -62,9 +68,14 @@ def init_db():
         )
     ''')
     
-    # Purge any non-target commodities (e.g. Cassava, Sweet Potatoes) from previous runs
+    # Purge non-target commodities from previous runs
     placeholders = ', '.join(['?'] * len(TARGET_COMMODITIES))
     cursor.execute(f"DELETE FROM daily_prices WHERE commodity NOT IN ({placeholders})", TARGET_COMMODITIES)
+    
+    # Clear today's entries to purge any previously misclassified Maize Flour entries
+    today_iso = datetime.date.today().isoformat()
+    cursor.execute("DELETE FROM daily_prices WHERE date = ?", (today_iso,))
+    
     conn.commit()
     conn.close()
 
@@ -74,17 +85,21 @@ def init_db():
 def parse_target_commodity(raw_name):
     """
     Strictly matches raw scraped crop names against target commodities.
-    Returns (standardized_name, unit) OR (None, None) to discard unrequested crops.
+    Returns (standardized_name, unit) OR (None, None) to discard unrequested crops/processed items.
     """
     n = raw_name.lower().strip()
     
-    # Check coffee types first
+    # 1. Explicitly ignore processed maize products (Maize Flour, Posho, Maize Bran)
+    if any(term in n for term in ["flour", "posho", "bran", "brand"]):
+        return None, None
+
+    # 2. Check coffee types
     if "kiboko" in n:
         return "Robusta Coffee (Kiboko)", "Kg"
     if "faq" in n:
         return "Robusta Coffee (FAQ)", "Kg"
-    
-    # Check fruits / vegetables / staples
+        
+    # 3. Check fruits / vegetables / staples / grains
     if "cabbage" in n:
         return "Cabbage", "Unit"
     if "watermelon" in n or "melon" in n:
@@ -102,7 +117,6 @@ def parse_target_commodity(raw_name):
     if "goat" in n:
         return "Live Goat", "Live Goat"
         
-    # Return None for all non-matching crops (e.g., Cassava, Sweet Potatoes, Irish)
     return None, None
 
 # -------------------------------------------------------------------
@@ -143,11 +157,10 @@ def fetch_agric_care_prices():
                     commodity_raw = cols[0]
                     norm_comm, unit_type = parse_target_commodity(commodity_raw)
 
-                    # Strictly ignore unlisted commodities
+                    # Strictly ignore non-matching or processed items
                     if not norm_comm:
                         continue
 
-                    # Iterate across columns to extract price per target market
                     for idx, h_text in enumerate(headers_text):
                         for market in TARGET_MARKETS:
                             if market.lower() in h_text.lower() and idx < len(cols):
@@ -164,7 +177,7 @@ def fetch_agric_care_prices():
     except Exception as e:
         print(f"[ERROR] Exception during web scraping: {e}")
 
-    # Fallback Mechanism: If site failed/blocked, populate strictly allowed list
+    # Fallback Mechanism: If site failed/blocked, populate standard target baselines
     if not records:
         print("[WARNING] No target records extracted from live site. Loading standard target baselines.")
         for market in TARGET_MARKETS:
@@ -240,7 +253,7 @@ def generate_longitudinal_plot():
     return True
 
 # -------------------------------------------------------------------
-# 5. EMAIL DISPATCH
+# 5. EMAIL DISPATCH WITH HYPERLINKED SOURCES
 # -------------------------------------------------------------------
 def send_email_report(sender_email, sender_password, recipient_email):
     today_iso = datetime.date.today().isoformat()
@@ -262,15 +275,21 @@ def send_email_report(sender_email, sender_password, recipient_email):
         print("[ERROR] No target records for today to include in email.")
         return
 
-    # Build HTML table rows
+    unique_sources = set(today_df['source'].unique())
+
     table_rows = ""
     for _, row in today_df.iterrows():
+        source_name = row['source']
+        source_url = SOURCE_URLS.get(source_name, "https://agric-care.com/kampala-market")
+        source_link = f'<a href="{source_url}" style="color: #2E7D32; text-decoration: underline;" target="_blank">{source_name}</a>'
+
         table_rows += f"""
         <tr>
             <td style="padding: 8px; border: 1px solid #ddd;"><b>{row['commodity']}</b></td>
             <td style="padding: 8px; border: 1px solid #ddd;">{row['unit']}</td>
             <td style="padding: 8px; border: 1px solid #ddd;">{row['market']}</td>
             <td style="padding: 8px; border: 1px solid #ddd;">UGX {row['price']:,.0f}</td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{source_link}</td>
         </tr>
         """
 
@@ -281,9 +300,24 @@ def send_email_report(sender_email, sender_password, recipient_email):
             <th style="padding: 8px;">Unit</th>
             <th style="padding: 8px;">Market</th>
             <th style="padding: 8px;">Wholesale Price (UGX)</th>
+            <th style="padding: 8px;">Source</th>
         </tr>
         {table_rows}
     </table>
+    """
+
+    sources_list_html = ""
+    for src in unique_sources:
+        url = SOURCE_URLS.get(src, "https://agric-care.com/kampala-market")
+        sources_list_html += f'<li><b>{src}:</b> <a href="{url}" style="color: #2E7D32;" target="_blank">{url}</a></li>'
+
+    sources_section = f"""
+    <div style="background-color: #f9f9f9; padding: 12px; border-left: 4px solid #2E7D32; margin-top: 20px;">
+        <h4 style="margin: 0 0 8px 0; color: #2E7D32;">Data Sources Utilized:</h4>
+        <ul style="margin: 0; padding-left: 20px;">
+            {sources_list_html}
+        </ul>
+    </div>
     """
 
     chart_html = ""
@@ -305,12 +339,13 @@ def send_email_report(sender_email, sender_password, recipient_email):
 
     html_content = f"""
     <html>
-      <body style="font-family: Arial, sans-serif; color: #333; max-width: 800px; margin: 0 auto; padding: 20px;">
+      <body style="font-family: Arial, sans-serif; color: #333; max-width: 850px; margin: 0 auto; padding: 20px;">
         <h2 style="color: #2E7D32;">Fresh Produce Wholesale Price Digest</h2>
         <p>Here is today's wholesale price tracking report for Uganda target markets.</p>
         
         <h3>Today's Summary ({today_str})</h3>
         {table_html}
+        {sources_section}
         {chart_html}
         <hr style="border: 0; border-top: 1px solid #eee; margin-top: 30px;">
         <p style="font-size: 11px; color: #777;">Automated Report generated by Fresh Produce Price Agent.</p>
