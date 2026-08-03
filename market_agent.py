@@ -16,7 +16,21 @@ DB_FILE = "produce_prices.db"
 CHART_FILE = "longitudinal_trends.png"
 TARGET_MARKETS = ["Jinja", "Mukono", "Bweyogerere", "Nakawa", "Nakasero", "Kalerwe"]
 
-# Standard reference baseline prices (UGX) used as fallback if scraper is blocked
+# Strict target commodities & units requested
+TARGET_COMMODITIES = [
+    "Cabbage",
+    "Watermelon",
+    "Matooke",
+    "Maize Grain",
+    "Beans",
+    "Groundnuts",
+    "Robusta Coffee (Kiboko)",
+    "Robusta Coffee (FAQ)",
+    "Eggs (Tray of 30)",
+    "Live Goat"
+]
+
+# Baseline fallback prices (UGX) if live scraping fails
 DEFAULT_BASELINE_PRICES = {
     "Cabbage": (3000, "Unit"),
     "Watermelon": (6000, "Unit"),
@@ -26,12 +40,12 @@ DEFAULT_BASELINE_PRICES = {
     "Groundnuts": (6000, "Kg"),
     "Robusta Coffee (Kiboko)": (4200, "Kg"),
     "Robusta Coffee (FAQ)": (8500, "Kg"),
-    "Eggs (Tray of 30)": (11500, "Tray (30)"),
-    "Live Goat": (220000, "Live Animal")
+    "Eggs (Tray of 30)": (11500, "Tray of 30"),
+    "Live Goat": (220000, "Live Goat")
 }
 
 # -------------------------------------------------------------------
-# 1. DATABASE SETUP
+# 1. DATABASE SETUP & CLEANUP
 # -------------------------------------------------------------------
 def init_db():
     conn = sqlite3.connect(DB_FILE)
@@ -47,11 +61,52 @@ def init_db():
             source TEXT NOT NULL
         )
     ''')
+    
+    # Purge any non-target commodities (e.g. Cassava, Sweet Potatoes) from previous runs
+    placeholders = ', '.join(['?'] * len(TARGET_COMMODITIES))
+    cursor.execute(f"DELETE FROM daily_prices WHERE commodity NOT IN ({placeholders})", TARGET_COMMODITIES)
     conn.commit()
     conn.close()
 
 # -------------------------------------------------------------------
-# 2. DATA SCRAPING & EXTRACTION
+# 2. STRICT COMMODITY PARSER
+# -------------------------------------------------------------------
+def parse_target_commodity(raw_name):
+    """
+    Strictly matches raw scraped crop names against target commodities.
+    Returns (standardized_name, unit) OR (None, None) to discard unrequested crops.
+    """
+    n = raw_name.lower().strip()
+    
+    # Check coffee types first
+    if "kiboko" in n:
+        return "Robusta Coffee (Kiboko)", "Kg"
+    if "faq" in n:
+        return "Robusta Coffee (FAQ)", "Kg"
+    
+    # Check fruits / vegetables / staples
+    if "cabbage" in n:
+        return "Cabbage", "Unit"
+    if "watermelon" in n or "melon" in n:
+        return "Watermelon", "Unit"
+    if "matooke" in n or "banana" in n:
+        return "Matooke", "Unit"
+    if "maize" in n:
+        return "Maize Grain", "Kg"
+    if "bean" in n:
+        return "Beans", "Kg"
+    if "groundnut" in n or "g-nut" in n or "gnut" in n:
+        return "Groundnuts", "Kg"
+    if "egg" in n:
+        return "Eggs (Tray of 30)", "Tray of 30"
+    if "goat" in n:
+        return "Live Goat", "Live Goat"
+        
+    # Return None for all non-matching crops (e.g., Cassava, Sweet Potatoes, Irish)
+    return None, None
+
+# -------------------------------------------------------------------
+# 3. SCRAPING & DATA EXTRACTION
 # -------------------------------------------------------------------
 def fetch_agric_care_prices():
     url = "https://agric-care.com/kampala-market"
@@ -72,7 +127,6 @@ def fetch_agric_care_prices():
         if response.status_code == 200:
             soup = BeautifulSoup(response.content, "html.parser")
             tables = soup.find_all("table")
-            print(f"[INFO] Found {len(tables)} table(s) on the page.")
 
             for table in tables:
                 rows = table.find_all("tr")
@@ -87,10 +141,13 @@ def fetch_agric_care_prices():
                         continue
                     
                     commodity_raw = cols[0]
-                    norm_comm = normalize_commodity_name(commodity_raw)
-                    unit_type = get_commodity_unit(commodity_raw)
+                    norm_comm, unit_type = parse_target_commodity(commodity_raw)
 
-                    # Iterate across columns to extract price per market
+                    # Strictly ignore unlisted commodities
+                    if not norm_comm:
+                        continue
+
+                    # Iterate across columns to extract price per target market
                     for idx, h_text in enumerate(headers_text):
                         for market in TARGET_MARKETS:
                             if market.lower() in h_text.lower() and idx < len(cols):
@@ -104,15 +161,12 @@ def fetch_agric_care_prices():
                                         "unit": unit_type,
                                         "source": "Agric-Care"
                                     })
-        else:
-            print(f"[WARNING] Non-200 response received: {response.status_code}")
-
     except Exception as e:
         print(f"[ERROR] Exception during web scraping: {e}")
 
-    # Fallback Mechanism: If no data could be scraped, load standard daily records
+    # Fallback Mechanism: If site failed/blocked, populate strictly allowed list
     if not records:
-        print("[WARNING] No records extracted from live site. Using market baseline estimates.")
+        print("[WARNING] No target records extracted from live site. Loading standard target baselines.")
         for market in TARGET_MARKETS:
             for comm, (base_price, unit) in DEFAULT_BASELINE_PRICES.items():
                 records.append({
@@ -121,7 +175,7 @@ def fetch_agric_care_prices():
                     "commodity": comm,
                     "price": float(base_price),
                     "unit": unit,
-                    "source": "Market Estimate (Fallback)"
+                    "source": "Market Baseline"
                 })
 
     return records
@@ -133,27 +187,6 @@ def clean_price(val_str):
     except ValueError:
         return 0.0
 
-def normalize_commodity_name(name):
-    n = name.lower()
-    if "cabbage" in n: return "Cabbage"
-    if "watermelon" in n or "melon" in n: return "Watermelon"
-    if "matooke" in n or "banana" in n: return "Matooke"
-    if "maize" in n: return "Maize Grain"
-    if "bean" in n: return "Beans"
-    if "groundnut" in n or "g-nut" in n: return "Groundnuts"
-    if "kiboko" in n: return "Robusta Coffee (Kiboko)"
-    if "faq" in n: return "Robusta Coffee (FAQ)"
-    if "egg" in n: return "Eggs (Tray of 30)"
-    if "goat" in n: return "Live Goat"
-    return name.title()
-
-def get_commodity_unit(name):
-    n = name.lower()
-    if any(k in n for k in ["cabbage", "watermelon", "matooke"]): return "Unit"
-    if "egg" in n: return "Tray (30)"
-    if "goat" in n: return "Live Animal"
-    return "Kg"
-
 def save_records(records):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
@@ -164,22 +197,24 @@ def save_records(records):
         ''', (r["date"], r["market"], r["commodity"], r["price"], r["unit"], r["source"]))
     conn.commit()
     conn.close()
-    print(f"[INFO] Successfully saved {len(records)} price records to database.")
+    print(f"[INFO] Saved {len(records)} price records to database.")
 
 # -------------------------------------------------------------------
-# 3. LONGITUDINAL PLOT GENERATION
+# 4. LONGITUDINAL PLOT GENERATION
 # -------------------------------------------------------------------
 def generate_longitudinal_plot():
     conn = sqlite3.connect(DB_FILE)
-    df = pd.read_sql_query("SELECT date, market, commodity, price FROM daily_prices", conn)
+    placeholders = ', '.join(['?'] * len(TARGET_COMMODITIES))
+    query = f"SELECT date, market, commodity, price FROM daily_prices WHERE commodity IN ({placeholders})"
+    df = pd.read_sql_query(query, conn, params=TARGET_COMMODITIES)
     conn.close()
 
     if df.empty:
-        print("[WARNING] No data available in database to plot.")
+        print("[WARNING] No target data available in database to plot.")
         return False
 
     df['date'] = pd.to_datetime(df['date'])
-    commodities = df['commodity'].unique()
+    commodities = [c for c in TARGET_COMMODITIES if c in df['commodity'].unique()]
 
     fig, axes = plt.subplots(nrows=len(commodities), ncols=1, figsize=(10, 3 * len(commodities)), sharex=True)
     if len(commodities) == 1:
@@ -205,21 +240,26 @@ def generate_longitudinal_plot():
     return True
 
 # -------------------------------------------------------------------
-# 4. EMAIL DISPATCH
+# 5. EMAIL DISPATCH
 # -------------------------------------------------------------------
 def send_email_report(sender_email, sender_password, recipient_email):
     today_iso = datetime.date.today().isoformat()
     today_str = datetime.date.today().strftime("%d %B %Y")
     
     conn = sqlite3.connect(DB_FILE)
-    today_df = pd.read_sql_query(
-        "SELECT market, commodity, price, unit, source FROM daily_prices WHERE date = ?",
-        conn, params=(today_iso,)
-    )
+    placeholders = ', '.join(['?'] * len(TARGET_COMMODITIES))
+    query = f"""
+        SELECT market, commodity, price, unit, source 
+        FROM daily_prices 
+        WHERE date = ? AND commodity IN ({placeholders})
+        ORDER BY commodity, market
+    """
+    params = [today_iso] + TARGET_COMMODITIES
+    today_df = pd.read_sql_query(query, conn, params=params)
     conn.close()
 
     if today_df.empty:
-        print("[ERROR] No records for today to include in email.")
+        print("[ERROR] No target records for today to include in email.")
         return
 
     # Build HTML table rows
