@@ -23,7 +23,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests beautifulsoup4 pandas matplotlib
 
-      # Restores produce_prices.db from previous daily runs automatically
       - name: Restore or Cache SQLite Database
         uses: actions/cache@v4
         with:
@@ -37,4 +36,6 @@ jobs:
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           SENDER_APP_PASSWORD: ${{ secrets.SENDER_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          AGRIC_CARE_EMAIL: ${{ secrets.AGRIC_CARE_EMAIL }}
+          AGRIC_CARE_PASSWORD: ${{ secrets.AGRIC_CARE_PASSWORD }}
         run: python market_agent.py
